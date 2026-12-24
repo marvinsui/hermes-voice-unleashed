@@ -77,6 +77,8 @@ CLOSED_KEYS_KEPT = 64  # reply keys of ended or cut-off replies an attached sess
 # line at info; any other end is a failure with a traceback.
 EXPECTED_ENDS = (ConnectionClosed, ConnectionError, vm_client.ConnectionError)
 _LAST_SPACE = re.compile(r".*\s", re.S)  # everything up to and including the last whitespace
+# A complete VoxCPM2 sentence starts with its English parenthesized instruction.
+_VOX_SENTENCE = re.compile(r"(\([A-Za-z][^()\n]*\)\s*.*?[.!?])(?=\s|$)", re.S)
 # A Desktop voice chat's replies start with a spoken summary in a say block, and a
 # model keeps writing them once the session's history holds some.
 SAY_OPEN = "<say>"
@@ -210,6 +212,11 @@ class VoiceSession:
         self.reply_id: Optional[str] = None
         self.reply_open = False  # the reply still takes text
         self.reply_request: Optional[vm_client.TTSRequest] = None
+        # A VoxCPM2 sentence has its own request. Keep every request for the current
+        # reply until its audio_end: these events may arrive in any order.
+        self._reply_requests: dict[str, vm_client.TTSRequest] = {}
+        self._reply_request_generation: dict[str, int] = {}
+        self._reply_generation = 0
         self._last_text_at = 0.0  # loop time of the reply's last text or of its turn's end
         self._unsent = ""  # reply text after the last whitespace, not yet sent to TTS
         self._cutter = SayCutter()  # page path: decides what of the reply's text is spoken
@@ -499,19 +506,41 @@ class VoiceSession:
         if shown:
             await self.send_page({"type": "reply_delta", "text": shown})
         self._unsent += spoken
+        if self._vox_instructions:
+            # Keep page text untouched; the spoken side is split only after a complete
+            # instruction-prefixed sentence is present. The final unpunctuated sentence
+            # remains here until _end_reply flushes it.
+            while match := _VOX_SENTENCE.search(self._unsent):
+                chunk = self._unsent[:match.end()].lstrip()
+                self._unsent = self._unsent[match.end():]
+                await self._send_tts(chunk)
+            return
         match = _LAST_SPACE.search(self._unsent)
         if match:
             chunk, self._unsent = self._unsent[:match.end()], self._unsent[match.end():]
             await self._send_tts(chunk)
 
+    @property
+    def _vox_instructions(self) -> bool:
+        return str(getattr(self.client, "tts_engine", "")).casefold() == "voxcpm2"
+
     async def _send_tts(self, chunk: str, request: Optional[vm_client.TTSRequest] = None) -> None:
-        """Send ``chunk`` to the reply's TTS request, opened here when it has none, or
-        to ``request`` when the text belongs to no reply."""
+        """Send a chunk through the reply stream, or to a supplied standalone request."""
         if not chunk.strip():
             return
         if request is None:
+            if self._vox_instructions:
+                request = self.duplex.tts_request(chunking="clause")
+                self._reply_requests[request.request_id] = request
+                self._reply_request_generation[request.request_id] = self._reply_generation
+                self.reply_request = request
+                await request.send(chunk)
+                await request.done()
+                return
             if self.reply_request is None:
                 self.reply_request = self.duplex.tts_request(chunking="clause")
+                self._reply_requests[self.reply_request.request_id] = self.reply_request
+                self._reply_request_generation[self.reply_request.request_id] = self._reply_generation
             request = self.reply_request
         await request.send(chunk)
 
@@ -609,7 +638,7 @@ class VoiceSession:
         request = self.reply_request
         if request is None:  # the turn said nothing
             await self._next_turn()
-        elif not request.done_sent:
+        elif not self._vox_instructions and not request.done_sent:
             await request.done()
 
     # --- VoiceManager's audio, to the page -------------------------------------------
@@ -714,20 +743,43 @@ class VoiceSession:
                 ended.set()
             return
         request = self.reply_request
+        generation = self._reply_request_generation.pop(rid, None)
+        tracked = self._reply_requests.pop(rid, None)
+        if tracked is not None and self.reply_request is tracked:
+            self.reply_request = None
+        if self._vox_instructions and generation is not None and generation == self._reply_generation \
+                and tracked is not None:
+            if tracked.done_sent and not tracked.cancelled and not self.reply_open and not any(
+                    gen == generation for gen in self._reply_request_generation.values()):
+                await self._next_turn()
+            return
         if request is None or rid != request.request_id or request.cancelled:
             return
         self.reply_request = None
         if not request.done_sent:
-            # VoiceManager ended the request on its own: it got no text for its flush
-            # timeout while the turn ran tools. The rest of the reply's text goes into a
-            # new request, and the end of the turn sees that none is open.
+            # VoiceManager ended the request on its own: it got no text for its flush timeout.
             return
         await self._next_turn()
 
     async def _on_barge(self, frame: dict) -> None:
         """The turn engine heard the user cut in; the server already stopped the reply."""
+        request_id = frame.get("request_id")
         request = self.reply_request
-        if request is not None and frame.get("request_id") == request.request_id:
+        generation = self._reply_request_generation.get(request_id)
+        if self._vox_instructions and generation != self._reply_generation:
+            return  # a late barge for an older sentence must not clear a newer reply
+        if self._vox_instructions:
+            # The server has already stopped the barged stream; cancel every other
+            # sentence request from the same reply so no queued sentence survives.
+            other_requests = [r for rid, r in self._reply_requests.items() if rid != request_id
+                              and self._reply_request_generation.get(rid) == generation]
+            await self.cancel_reply("barge", send_cancel=False)
+            for other in other_requests:
+                if not other.cancelled:
+                    with contextlib.suppress(Exception):
+                        await other.cancel()
+            self.tracker.reply_ended()
+        elif request is not None and request_id == request.request_id:
             await self.cancel_reply("barge", send_cancel=False)
             self.tracker.reply_ended()
         else:  # the reply's text was done but its tail was still playing
@@ -1202,6 +1254,7 @@ class VoiceSession:
         self._cancel_finishing()
         self._retire(self.reply_key)
         self.reply_id = uuid.uuid4().hex
+        self._reply_generation += 1
         self.reply_open, self.reply_request, self._unsent = True, None, ""
         # The gateway interrupts the old turn for the new message.
         self._turn_started, self._turn_over = False, False
@@ -1215,6 +1268,7 @@ class VoiceSession:
         if self._prompt_reply is not None:
             (self.reply_id,), self._prompt_reply = self._prompt_reply, None
         self._turn_started, self._turn_over = True, False  # the blocked turn goes on
+        self._reply_generation += 1
         self.reply_open, self.reply_request, self._unsent = True, None, ""
         self._cutter = SayCutter()
 
@@ -1258,13 +1312,14 @@ class VoiceSession:
         self._unsent = ""  # a closed reply's held word is never spoken, not even by a notice
         self._retire(self.reply_key)
         request, self.reply_request = self.reply_request, None
+        requests = list(self._reply_requests.values())
         prompt, self._prompt_request = self._prompt_request, None
-        for stopped in (request, prompt):
-            if stopped is not None:
-                self._dropped.add(stopped.request_id)
-                if send_cancel and not stopped.cancelled:
-                    with contextlib.suppress(Exception):
-                        await stopped.cancel()
+        stopped_requests = {item.request_id: item for item in (*requests, request, prompt) if item is not None}
+        for stopped in stopped_requests.values():
+            self._dropped.add(stopped.request_id)
+            if send_cancel and not stopped.cancelled:
+                with contextlib.suppress(Exception):
+                    await stopped.cancel()
         return request or prompt
 
     async def _send_turn_done(self) -> None:

@@ -3,6 +3,33 @@
 A voice interface to Hermes. Talk to your agent hands-free, hear it answer,
 and see what it does while it works.
 
+## 中文说明
+
+Voice Unleashed 是 Hermes 的语音交互界面。你可以免手操作与 Agent 对话、收听回复，
+并在网页中查看它正在进行的工作。以下保留上游完整英文文档；本节补充项目简介及本次
+VoxCPM2 instruction 改动的中文说明。
+
+## VoxCPM2 sentence instructions / VoxCPM2 逐句语音指令
+
+When VoiceManager reports `tts_engine=voxcpm2`, a reply may prefix each spoken sentence
+with an English instruction in parentheses, for example:
+
+```text
+(Calm, reassuring.)Let's take this one step at a time. (Bright and upbeat.)We have a plan.
+```
+
+Voice Unleashed sends each complete instruction-prefixed sentence as its own VoiceManager
+TTS request. The final sentence without terminal punctuation is flushed when the reply ends.
+The page transcript remains the original model text. Other TTS engines keep the existing
+single streaming-request behavior. See the bilingual
+[Windows + VoxCPM2 integration notes](docs/windows-voxcpm2.md) for the build,
+configuration, verification, and safety scope used for this integration.
+
+当 VoiceManager 报告 `tts_engine=voxcpm2` 时，回复中的每个朗读句子可以带英文括号
+instruction。Voice Unleashed 会将每个完整的 instruction + 句子分别提交为一个
+VoiceManager TTS request；回复结束时也会刷新没有句末标点的最后一句。网页 transcript
+仍显示模型原文；其他 TTS engine 继续使用原有的单条 streaming request 行为。
+
 <p>
   <img src="docs/screenshots/question-with-choices.png" width="260" alt="A question from the model with its choices as buttons">
   <img src="docs/screenshots/approval.png" width="260" alt="An approval prompt with the command and one button per choice">
